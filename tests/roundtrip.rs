@@ -426,3 +426,55 @@ fn repack_shrink_roundtrip() {
     let base = RawFile::open(sample("small2.RAW")).unwrap();
     assert_eq!(base.centroid_peaks(3).len(), rf2.centroid_peaks(3).len());
 }
+
+/// Orbitrap Astral writes MS2 scans that recorded no peaks as header-only packets:
+/// peaklist_words (+8) == 0, and +40 holds the f32 scan range (150.0, 2000.0), not a
+/// count (PXD070049 LFQ_Astral_DIA_15min_50ng_Condition_A_REP1.raw, scans 287846,
+/// 290268, 291626, 294211). Rewrite a real centroid scan into that form in memory,
+/// then assert both write paths author into it and the peaks read back exactly.
+fn header_only(rf: &mut RawFile, scan: u32) {
+    let idx = (scan - rf.first_scan) as usize;
+    let pkt = (rf.data_addr + rf.index[idx].offset) as usize;
+    rf.bytes[pkt + 8..pkt + 12].copy_from_slice(&0u32.to_le_bytes());
+    rf.bytes[pkt + 40..pkt + 44].copy_from_slice(&150.0f32.to_le_bytes());
+    rf.bytes[pkt + 44..pkt + 48].copy_from_slice(&2000.0f32.to_le_bytes());
+    assert!(rf.centroid_peaks(scan).is_empty(), "precondition: reads as a scan with no peaks");
+}
+
+fn assert_reads_back(rf: &RawFile, scan: u32, want: &[(f64, f32)]) {
+    let got = rf.centroid_peaks(scan);
+    assert_eq!(got.len(), want.len());
+    for (g, w) in got.iter().zip(want) {
+        assert!((g.mz - w.0).abs() < 1e-4, "m/z {} vs {}", g.mz, w.0);
+        assert!((g.intensity - w.1).abs() < 1e-3);
+    }
+}
+
+#[test]
+fn author_into_header_only_astral_packet_roundtrip() {
+    let mut rf = RawFile::open(sample("small2.RAW")).unwrap();
+    header_only(&mut rf, 2);
+    let peaks = synthetic_pairs(20);
+    rf.author_centroids(2, &peaks).unwrap();
+    let out = format!("{}/header_only_author.raw", env!("CARGO_TARGET_TMPDIR"));
+    rf.save(&out).unwrap();
+    let rf2 = RawFile::open(&out).unwrap();
+    assert!(rf2.checksum_valid());
+    assert_reads_back(&rf2, 2, &peaks);
+}
+
+#[test]
+fn repack_into_header_only_astral_packet_roundtrip() {
+    let mut rf = RawFile::open(sample("small2.RAW")).unwrap();
+    let neighbour = rf.centroid_peaks(3);
+    header_only(&mut rf, 2);
+    let peaks = synthetic_pairs(600); // far past the original packet budget
+    rf.repack_centroids(2, &peaks).unwrap();
+    let out = format!("{}/header_only_repack.raw", env!("CARGO_TARGET_TMPDIR"));
+    rf.save(&out).unwrap();
+    let rf2 = RawFile::open(&out).unwrap();
+    assert!(rf2.checksum_valid());
+    assert_reads_back(&rf2, 2, &peaks);
+    assert_eq!(rf2.centroid_peaks(3).len(), neighbour.len(), "relocated neighbour intact");
+    assert!((rf2.centroid_peaks(3)[0].mz - neighbour[0].mz).abs() < 1e-9);
+}

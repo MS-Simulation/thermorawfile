@@ -521,6 +521,22 @@ fn centroid_record_width(peaklist_size: u32, count: u32) -> Option<usize> {
     }
 }
 
+/// Native centroid record width of an existing centroid-only packet, for the write paths.
+///
+/// `peaklist_words == 0` means the packet has NO peaklist at all — not even the u32 count
+/// word — so `count` (read at +40) is not a count but whatever follows the header. Orbitrap
+/// Astral writes such header-only 64-byte packets for MS2 scans that recorded no peaks
+/// (4 of 293,271 MS2 scans in PXD070049 `LFQ_Astral_DIA_15min_50ng_Condition_A_REP1.raw`,
+/// where +40 holds the f32 scan range 150.0/2000.0). Like an empty peaklist, it carries no
+/// width signal, so it takes the narrow default. Any other mismatch stays an error (None).
+fn native_centroid_width(peaklist_words: u32, count: u32) -> Option<usize> {
+    if peaklist_words == 0 || count == 0 {
+        Some(8)
+    } else {
+        centroid_record_width(peaklist_words, count)
+    }
+}
+
 /// Whether a centroid peak list uses the wide (12-byte) record. Read-path helper:
 /// an ambiguous layout falls back to narrow (lenient decode of whatever peaks are
 /// present); the write path uses [`centroid_record_width`] directly and fails closed.
@@ -1745,15 +1761,11 @@ impl RawFile {
         // older-FTMS MS2 are both narrow).
         let centroid_bytes: usize = if profile_size == 0 && pkt + 44 <= self.bytes.len() {
             let cnt = u32::from_le_bytes(self.bytes[pkt + 40..pkt + 44].try_into().unwrap());
-            if cnt == 0 {
-                8
-            } else {
-                centroid_record_width(peaklist_words, cnt).ok_or_else(|| {
-                    err("centroid packet has an unrecognized peaklist layout (words \
-                         match neither 1+2*count nor 1+3*count); refusing to author to \
-                         avoid silent m/z corruption")
-                })?
-            }
+            native_centroid_width(peaklist_words, cnt).ok_or_else(|| {
+                err("centroid packet has an unrecognized peaklist layout (words \
+                     match neither 1+2*count nor 1+3*count); refusing to author to \
+                     avoid silent m/z corruption")
+            })?
         } else if profile_size == 0 {
             8 // packet too short to read the count field — narrow default
         } else {
@@ -1916,13 +1928,9 @@ impl RawFile {
         let peaklist_words = u32::from_le_bytes(self.bytes[pkt + 8..pkt + 12].try_into().unwrap());
         let centroid_bytes: usize = if profile_size == 0 && pkt + 44 <= self.bytes.len() {
             let cnt = u32::from_le_bytes(self.bytes[pkt + 40..pkt + 44].try_into().unwrap());
-            if cnt == 0 {
-                8
-            } else {
-                centroid_record_width(peaklist_words, cnt).ok_or_else(|| {
-                    err("centroid packet has an unrecognized peaklist layout; refusing to repack")
-                })?
-            }
+            native_centroid_width(peaklist_words, cnt).ok_or_else(|| {
+                err("centroid packet has an unrecognized peaklist layout; refusing to repack")
+            })?
         } else if profile_size == 0 {
             8
         } else {
@@ -3226,5 +3234,34 @@ mod robustness_tests {
         let rf = super::RawFile::open(&path).expect("open fixture");
         let c = rf.scan_event_consistency(2000);
         assert!(c.looks_consistent(), "fixture scan-events look mis-decoded: {:?}", c);
+    }
+}
+
+#[cfg(test)]
+mod native_centroid_width_tests {
+    use super::native_centroid_width;
+
+    #[test]
+    fn header_only_packet_is_empty_not_unrecognized() {
+        // PXD070049 Astral DIA, scan 287846: a 64-byte packet with peaklist_words == 0,
+        // where +40 holds f32 150.0 (0x43160000), not a peak count.
+        assert_eq!(native_centroid_width(0, 0x4316_0000), Some(8));
+    }
+
+    #[test]
+    fn empty_peaklist_takes_narrow_default() {
+        assert_eq!(native_centroid_width(1, 0), Some(8));
+    }
+
+    #[test]
+    fn real_layouts_are_detected() {
+        assert_eq!(native_centroid_width(1 + 2 * 50, 50), Some(8));
+        assert_eq!(native_centroid_width(1 + 3 * 50, 50), Some(12));
+    }
+
+    #[test]
+    fn a_genuine_mismatch_still_fails_closed() {
+        assert_eq!(native_centroid_width(1 + 2 * 50 + 1, 50), None);
+        assert_eq!(native_centroid_width(7, 0x4316_0000), None);
     }
 }
