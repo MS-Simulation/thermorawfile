@@ -7,10 +7,13 @@ licensed under the Apache License, Version 2.0.
 
 The src/generic_record.rs module is ported from the "OpenTFRaw" project
 (https://github.com/Sigilweaver/OpenTFRaw), Copyright 2026 Sigilweaver Holdings LLC,
-licensed under the Apache License, Version 2.0. Format documentation (v66 scan-event
-layout, preamble offsets, frequency-to-m/z calibration) was also cross-referenced
-against OpenTFRaw and the "unfinnigan" project (Gene Selkov) — both reverse-engineered
-from public PRIDE deposits.
+licensed under the Apache License, Version 2.0. The scan-event layout detection in
+src/lib.rs (the order in which record layouts are tried, the preamble plausibility check
+and the walk over named and counted events) is ported from OpenTFRaw v4.0.0 under the
+same license. Format documentation (v66 scan-event layout, preamble offsets,
+frequency-to-m/z calibration) was also cross-referenced against OpenTFRaw and the
+"unfinnigan" project (Gene Selkov) — both reverse-engineered from public PRIDE
+deposits.
 
 Sample .raw files under tests/data/ are taken from the ThermoRawFileParser project
 (https://github.com/compomics/ThermoRawFileParser), licensed under the Apache
