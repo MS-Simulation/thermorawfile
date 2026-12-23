@@ -1,5 +1,5 @@
 //! The per-chunk profile `fudge` is an additive m/z correction applied after the
-//! frequency→m/z conversion (OpenTFRaw 420dcef). Checked on the Orbitrap Velos sample,
+//! frequency→m/z conversion (OpenTFRaw v1.4.1). Checked on the Orbitrap Velos sample,
 //! where every MS1 profile chunk carries one (up to ~1.2e-3 m/z).
 
 use thermorawfile::{Calibration, RawFile};

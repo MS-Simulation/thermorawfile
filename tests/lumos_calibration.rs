@@ -11,7 +11,7 @@
 //! The scan event stores the frequency→m/z calibration; the per-scan trailer stores the
 //! same coefficients as "Conversion Parameter A/B/C". The two are written independently
 //! by the instrument, so agreement on every MS1 scan, with the record found at event+160,
-//! checks that offset for this layout (OpenTFRaw 6ec90a3).
+//! checks that offset for this layout (OpenTFRaw v3.0.0).
 
 use thermorawfile::RawFile;
 

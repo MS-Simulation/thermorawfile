@@ -138,7 +138,7 @@ impl Profile {
 
     /// Every stored point as `(m/z, intensity)`: the grid frequency converted under
     /// `calib`, plus the chunk's `fudge`. The fudge is an additive m/z correction
-    /// applied after conversion, not a frequency offset (OpenTFRaw 420dcef). On real
+    /// applied after conversion, not a frequency offset (OpenTFRaw v1.4.1). On real
     /// Astral, Q Exactive HF and Fusion Lumos MS1 every chunk carries one, up to
     /// ~2e-2 m/z. With it, the mean signed offset of parabolic profile apexes from the
     /// stored centroids drops to ≤3e-6 m/z (from up to 2.6e-4 without it), and the mean
@@ -381,8 +381,8 @@ struct MsRunHeader {
 
 // Scan-event field offsets within a fixed-size event record (rev 66), per the
 // OpenTFRaw v66 scan-event layout (§22; 136-byte preamble). unthermo's
-// variable-length v66 layout differs. Events are a contiguous fixed-stride array
-// in [scantrailer+4, scanparams).
+// variable-length v66 layout differs. Events lie back to back in
+// [scantrailer+4, scanparams); `locate_scan_events` finds where each one starts.
 const EV_MS_ORDER: usize = 6; // preamble: 1 = MS1, 2 = MS2
 const EV_ANALYZER: usize = 40; // 0 = ITMS, 4 = FTMS
 const EV_ISO_CENTER: usize = 140; // f64 precursor / isolation-window center m/z
@@ -418,11 +418,12 @@ pub struct RawFile {
     pub controller_dir: Vec<(usize, u64)>,
     /// MS device's error-log address (used as the scan-params lower bound on read).
     pub error_log_addr: u64,
-    /// Fixed stride of a scan-event record (bytes); 0 if it could not be derived.
+    /// Stride of the scan-event records (bytes) when every record has the same size;
+    /// 0 if the sizes vary or the events could not be decoded.
     pub scan_event_size: usize,
     /// Absolute byte offset of each scan's event record, one per scan (first..=last).
     /// Empty if the scan events could not be decoded. Authoritative for both fixed-
-    /// stride and variable-length layouts (see `walk_variable_scan_events`).
+    /// stride and variable-length layouts (see `locate_scan_events`).
     scan_event_offsets: Vec<usize>,
     pub index: Vec<ScanIndexEntry>,
     /// Per-scan trailer parameters (v64+ scan-parameters GenericRecord stream); empty if absent.
@@ -652,32 +653,14 @@ impl RawFile {
             });
         }
 
-        // Scan events live in [scantrailer+4, scanparams). Two layouts:
-        //  - FIXED-stride (Astral, Velos): every event padded to the same size, so the
-        //    stride is region/n exactly.
-        //  - VARIABLE-length (Orbitrap Fusion-class): MS1 events are shorter than MS2
-        //    (no reaction record), so there is no single stride; the per-event offsets
-        //    must be derived by walking the event grammar.
-        // `scan_event_size` is kept as the fixed stride (0 when variable);
-        // `scan_event_offsets` is the authoritative per-scan offset table for both.
-        let region = (ms.scanparams_addr).saturating_sub(ms.scantrailer_addr + 4) as usize;
-        let scan_event_size = if n > 0 && region >= n && region % n == 0 {
-            region / n
-        } else {
-            0
-        };
+        // Scan events lie back to back in [scantrailer+4, scanparams); see
+        // `locate_scan_events` for how their sizes are found. `scan_event_offsets` is
+        // the authoritative per-scan offset table; `scan_event_size` is the stride when
+        // every record has the same size (0 otherwise).
         let base = (ms.scantrailer_addr as usize).saturating_add(4);
-        let scan_event_offsets: Vec<usize> = if scan_event_size > 0 {
-            // Checked: a corrupt stride/address yields an empty table (→ no scan events)
-            // rather than wrapped offsets.
-            (0..n)
-                .map(|i| i.checked_mul(scan_event_size).and_then(|d| base.checked_add(d)))
-                .collect::<Option<Vec<_>>>()
-                .unwrap_or_default()
-        } else {
-            walk_variable_scan_events(&bytes, base, ms.scanparams_addr as usize, n)
-                .unwrap_or_default()
-        };
+        let scan_event_offsets =
+            locate_scan_events(&bytes, base, ms.scanparams_addr as usize, n).unwrap_or_default();
+        let scan_event_size = uniform_stride(&scan_event_offsets, ms.scanparams_addr as usize);
 
         // Best-effort: per-scan trailer parameters (v64+). Failure → empty, file still opens.
         let scan_params =
@@ -811,7 +794,7 @@ impl RawFile {
         // at a layout-dependent offset within the trailer event, right after the acquisition
         // window: +216 (body+80) in 136/144-byte bodies — Astral, Q Exactive HF, Exploris —
         // and +160 (body+24) in 96-byte primary bodies — Velos, Fusion Lumos (checked on
-        // PXD031322, see tests/lumos_calibration.rs; OpenTFRaw 6ec90a3 fixed the same layout).
+        // PXD031322, see tests/lumos_calibration.rs; OpenTFRaw v3.0.0 fixed the same layout).
         // In every file checked only one of the two holds a record. Try those KNOWN offsets first so an
         // accidental earlier byte pattern can't mask the real record; only then fall back to
         // scanning the event for the first plausible record (handles unknown revisions).
@@ -2644,6 +2627,121 @@ fn read_version(b: &[u8]) -> u32 {
     u32::from_le_bytes(b[36..40].try_into().unwrap())
 }
 
+/// Per-scan offsets of the rev-66 scan-event records in `[base, end)`, or `None` if no
+/// layout fits. No record stores its own size, so the layouts are tried in this order:
+///
+/// 1. The event grammar (`walk_variable_scan_events`), used by Tribrid files whose MS1
+///    and MS2 events differ in size, and by multiplexed Q Exactive scans.
+/// 2. Named events: Exploris 136-byte bodies whose last u32 counts UTF-16LE characters
+///    stored after the body (targeted MS2 with a named inclusion list).
+/// 3. Counted events: Q Exactive / Exploris bodies (136 or 144 bytes) holding one
+///    56-byte reaction per precursor, plus any name.
+/// 4. One size for every record, when the region divides evenly by `n`.
+///
+/// Each walk is used only if every preamble is plausible and the walk ends exactly at
+/// `end`. The walks go first because a stream of mixed record sizes can still divide
+/// evenly by `n`, and the uniform size would then put every scan's metadata at the
+/// wrong offset without any error. Order and checks follow OpenTFRaw v4.0.0
+/// (`reader.rs`, `v66_body_sizes`; format docs §21.3, Apache-2.0).
+fn locate_scan_events(b: &[u8], base: usize, end: usize, n: usize) -> Option<Vec<usize>> {
+    if n == 0 || end <= base || end > b.len() {
+        return None;
+    }
+    walk_variable_scan_events(b, base, end, n)
+        .or_else(|| walk_sized_scan_events(b, base, end, n, 136, false))
+        .or_else(|| walk_sized_scan_events(b, base, end, n, 136, true))
+        .or_else(|| walk_sized_scan_events(b, base, end, n, 144, true))
+        .or_else(|| {
+            let region = end - base;
+            if region < n || region % n != 0 {
+                return None;
+            }
+            let stride = region / n;
+            (0..n).map(|i| i.checked_mul(stride).and_then(|d| base.checked_add(d))).collect()
+        })
+}
+
+/// The common record size when `offsets` are evenly spaced up to `end`, else 0.
+fn uniform_stride(offsets: &[usize], end: usize) -> usize {
+    let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
+        return 0;
+    };
+    let stride = end.saturating_sub(last);
+    let even = stride > 0
+        && offsets.windows(2).all(|w| w[1] - w[0] == stride)
+        && first + stride * offsets.len() == end;
+    if even {
+        stride
+    } else {
+        0
+    }
+}
+
+/// The documented enum fields of a rev-66 preamble hold valid codes: polarity,
+/// scan mode, MS order 1..=8, a defined scan type, the dependent flag, ionization and
+/// analyzer. Rejects body bytes that merely resemble a record start. Ported from
+/// OpenTFRaw `is_plausible_v66_preamble` (Apache-2.0), which accepts analyzer codes
+/// 0..=5 only. Code 7 is added here: it is the Astral analyzer (ASTMS), stored on
+/// every MS2 event of the PXD070072 Orbitrap Astral run.
+fn is_plausible_preamble(p: &[u8]) -> bool {
+    p.len() >= 136
+        && p[4] <= 1
+        && p[5] <= 1
+        && (1..=8).contains(&p[6])
+        && p[7] <= 7
+        && p[7] != 5
+        && p[10] <= 1
+        && p[11] <= 9
+        && (p[40] <= 5 || p[40] == 7)
+}
+
+/// Walk records whose sizes are written in the records (named and counted events).
+/// `fixed_body` is the body of an event with one reaction and no name; with
+/// `by_reactions`, the body starts with a reaction count and grows 56 bytes for each
+/// reaction after the first. The last u32 of the fixed part counts the UTF-16LE name
+/// characters that follow the body. Returns the offsets only if at least one record
+/// differs from `fixed_body` (otherwise the uniform size gives the same table), every
+/// preamble is plausible, and the walk ends exactly at `end`. Ported from OpenTFRaw
+/// `walk_v66_bodies` (Apache-2.0).
+fn walk_sized_scan_events(
+    b: &[u8],
+    base: usize,
+    end: usize,
+    n: usize,
+    fixed_body: usize,
+    by_reactions: bool,
+) -> Option<Vec<usize>> {
+    const PREAMBLE: usize = 136;
+    const REACTION: usize = 56;
+    let u32at = |o: usize| -> Option<usize> {
+        let e = o.checked_add(4)?;
+        (e <= end).then(|| u32::from_le_bytes(b[o..e].try_into().unwrap()) as usize)
+    };
+    let mut offsets = Vec::new(); // grows only with records found inside the region
+    let mut varied = false;
+    let mut off = base;
+    for _ in 0..n {
+        let body_start = off.checked_add(PREAMBLE)?;
+        if body_start.checked_add(fixed_body)? > end || !is_plausible_preamble(&b[off..body_start]) {
+            return None;
+        }
+        let mut fixed = fixed_body;
+        if by_reactions {
+            let extra = u32at(body_start)?.checked_sub(1)?;
+            fixed = fixed.checked_add(extra.checked_mul(REACTION)?)?;
+        }
+        let name_bytes = u32at(body_start.checked_add(fixed)?.checked_sub(4)?)?.checked_mul(2)?;
+        let next = body_start.checked_add(fixed)?.checked_add(name_bytes)?;
+        if next > end {
+            return None;
+        }
+        varied |= fixed + name_bytes != fixed_body;
+        offsets.push(off);
+        off = next;
+    }
+    (varied && off == end).then_some(offsets)
+}
+
 /// Walk the variable-length scan-event stream (Orbitrap Fusion-class) to derive each
 /// event's absolute byte offset. Returns one offset per scan, or `None` if the grammar
 /// doesn't fit — a fail-safe: a layout we can't model yields no offsets rather than
@@ -2675,7 +2773,9 @@ fn walk_variable_scan_events(b: &[u8], base: usize, region_end: usize, n: usize)
     let mut offsets = Vec::with_capacity(n.min(1 << 20));
     let mut off = base;
     for _ in 0..n {
-        if off.checked_add(PREAMBLE + 4).map_or(true, |e| e > region_end) {
+        if off.checked_add(PREAMBLE + 4).map_or(true, |e| e > region_end)
+            || !is_plausible_preamble(&b[off..off + PREAMBLE])
+        {
             return None;
         }
         offsets.push(off);
@@ -3263,5 +3363,127 @@ mod native_centroid_width_tests {
     fn a_genuine_mismatch_still_fails_closed() {
         assert_eq!(native_centroid_width(1 + 2 * 50 + 1, 50), None);
         assert_eq!(native_centroid_width(7, 0x4316_0000), None);
+    }
+}
+
+#[cfg(test)]
+mod scan_event_layout_tests {
+    use super::{locate_scan_events, uniform_stride};
+
+    /// A plausible rev-66 preamble: positive, centroid, `ms_order`, Full scan, NSI, FTMS.
+    fn preamble(ms_order: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 136];
+        p[4] = 1;
+        p[6] = ms_order;
+        p[10] = u8::from(ms_order > 1);
+        p[11] = 5;
+        p[40] = 4;
+        p
+    }
+
+    /// The same record read out by the Astral analyzer (ASTMS, code 7).
+    fn astral(mut record: Vec<u8>) -> Vec<u8> {
+        record[40] = 7;
+        record
+    }
+
+    /// An Exploris named event: a 136-byte body whose last u32 counts the UTF-16LE
+    /// characters of `name`, stored right after the body.
+    fn named(name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut r = preamble(2);
+        let mut body = vec![0u8; 136];
+        body[132..136].copy_from_slice(&(units.len() as u32).to_le_bytes());
+        r.extend(body);
+        units.iter().for_each(|u| r.extend(u.to_le_bytes()));
+        r
+    }
+
+    /// A Q Exactive counted event: a 144-byte body for one reaction, 56 bytes more for
+    /// each further reaction, starting with the reaction count.
+    fn counted(reactions: u32) -> Vec<u8> {
+        let mut r = preamble(2);
+        let mut body = vec![0u8; 144 + 56 * (reactions as usize - 1)];
+        body[0..4].copy_from_slice(&reactions.to_le_bytes());
+        // Make the event-grammar walk fail, as the unknown u32 after the reactions does
+        // on real files when it is not 1.
+        let after = 4 + 56 * reactions as usize;
+        body[after..after + 4].copy_from_slice(&200u32.to_le_bytes());
+        r.extend(body);
+        r
+    }
+
+    fn stream(records: &[Vec<u8>]) -> (Vec<u8>, Vec<usize>) {
+        let mut b = Vec::new();
+        let mut starts = Vec::new();
+        for r in records {
+            starts.push(b.len());
+            b.extend(r);
+        }
+        (b, starts)
+    }
+
+    #[test]
+    fn named_walk_precedes_an_evenly_dividing_stream() {
+        // 272 + 292 + 272 + 292 = 4 * 282: a uniform 282-byte size would misplace
+        // every record after the first.
+        let (b, starts) = stream(&[named(""), named("pep_TARGET"), named(""), named("pep_TARGET")]);
+        assert_eq!(b.len() % 4, 0);
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 4), Some(starts.clone()));
+        assert_eq!(uniform_stride(&starts, b.len()), 0);
+    }
+
+    #[test]
+    fn astral_analyzer_events_are_walked() {
+        // Astral MS2 events store analyzer code 7; a check that accepted only 0..=5
+        // would reject every walk and fall back to the misplacing uniform size.
+        let (b, starts) = stream(&[
+            named(""),
+            astral(named("pep_TARGET")),
+            astral(named("")),
+            astral(named("pep_TARGET")),
+        ]);
+        assert_eq!(b.len() % 4, 0);
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 4), Some(starts));
+    }
+
+    #[test]
+    fn counted_walk_reads_multiplexed_records() {
+        let (b, starts) = stream(&[counted(1), counted(2), counted(3), counted(1)]);
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 4), Some(starts));
+    }
+
+    #[test]
+    fn a_walk_that_misses_the_end_is_not_used() {
+        let (mut b, _) = stream(&[named(""), named("pep_TARGET"), named(""), named("pep_TARGET")]);
+        b.extend([0u8; 2]); // 1130 bytes: no walk ends there, and 4 does not divide it
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 4), None);
+    }
+
+    #[test]
+    fn an_implausible_preamble_rejects_the_walk() {
+        let (mut b, _) = stream(&[named(""), named("pep_TARGET"), named(""), named("pep_TARGET")]);
+        b[272 + 40] = 9; // no analyzer has code 9
+        // Only the uniform size is left, as in OpenTFRaw.
+        let uniform: Vec<usize> = (0..4).map(|i| i * 282).collect();
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 4), Some(uniform));
+    }
+
+    #[test]
+    fn uniform_records_keep_their_stride() {
+        let (b, starts) = stream(&[named(""), named(""), named("")]);
+        let offsets = locate_scan_events(&b, 0, b.len(), 3).unwrap();
+        assert_eq!(offsets, starts);
+        assert_eq!(uniform_stride(&offsets, b.len()), 272);
+    }
+
+    #[test]
+    fn corrupt_counts_do_not_panic() {
+        let (mut b, _) = stream(&[counted(1), counted(2)]);
+        b[136..140].copy_from_slice(&u32::MAX.to_le_bytes());
+        b[136 + 140..136 + 144].copy_from_slice(&u32::MAX.to_le_bytes());
+        let _ = locate_scan_events(&b, 0, b.len(), 2);
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 0), None);
+        assert_eq!(locate_scan_events(&b, 0, b.len() + 1, 2), None);
     }
 }

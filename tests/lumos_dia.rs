@@ -8,7 +8,7 @@
 //! THERMORAWFILE_LUMOS_RAW=$PWD/OFL001513-YLL-GPF-15K-1.raw cargo test --release --test lumos_dia -- --ignored
 //! ```
 //!
-//! OpenTFRaw 5e7d26d found that this 232/288 stream also fits the 232/344 size equation, which
+//! OpenTFRaw v3.0.0 found that this 232/288 stream also fits the 232/344 size equation, which
 //! put isolation windows on the wrong scans. We walk the event grammar instead of solving for
 //! sizes, so this test pins the result rather than a fix: every event is checked against the
 //! per-scan trailer, which the instrument writes independently. The trailer's conversion
