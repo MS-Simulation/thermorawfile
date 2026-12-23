@@ -2680,7 +2680,9 @@ fn uniform_stride(offsets: &[usize], end: usize) -> usize {
 /// The documented enum fields of a rev-66 preamble hold valid codes: polarity,
 /// scan mode, MS order 1..=8, a defined scan type, the dependent flag, ionization and
 /// analyzer. Rejects body bytes that merely resemble a record start. Ported from
-/// OpenTFRaw `is_plausible_v66_preamble` (Apache-2.0).
+/// OpenTFRaw `is_plausible_v66_preamble` (Apache-2.0), which accepts analyzer codes
+/// 0..=5 only. Code 7 is added here: it is the Astral analyzer (ASTMS), stored on
+/// every MS2 event of the PXD070072 Orbitrap Astral run.
 fn is_plausible_preamble(p: &[u8]) -> bool {
     p.len() >= 136
         && p[4] <= 1
@@ -2690,7 +2692,7 @@ fn is_plausible_preamble(p: &[u8]) -> bool {
         && p[7] != 5
         && p[10] <= 1
         && p[11] <= 9
-        && p[40] <= 5
+        && (p[40] <= 5 || p[40] == 7)
 }
 
 /// Walk records whose sizes are written in the records (named and counted events).
@@ -3379,6 +3381,12 @@ mod scan_event_layout_tests {
         p
     }
 
+    /// The same record read out by the Astral analyzer (ASTMS, code 7).
+    fn astral(mut record: Vec<u8>) -> Vec<u8> {
+        record[40] = 7;
+        record
+    }
+
     /// An Exploris named event: a 136-byte body whose last u32 counts the UTF-16LE
     /// characters of `name`, stored right after the body.
     fn named(name: &str) -> Vec<u8> {
@@ -3423,6 +3431,20 @@ mod scan_event_layout_tests {
         assert_eq!(b.len() % 4, 0);
         assert_eq!(locate_scan_events(&b, 0, b.len(), 4), Some(starts.clone()));
         assert_eq!(uniform_stride(&starts, b.len()), 0);
+    }
+
+    #[test]
+    fn astral_analyzer_events_are_walked() {
+        // Astral MS2 events store analyzer code 7; a check that accepted only 0..=5
+        // would reject every walk and fall back to the misplacing uniform size.
+        let (b, starts) = stream(&[
+            named(""),
+            astral(named("pep_TARGET")),
+            astral(named("")),
+            astral(named("pep_TARGET")),
+        ]);
+        assert_eq!(b.len() % 4, 0);
+        assert_eq!(locate_scan_events(&b, 0, b.len(), 4), Some(starts));
     }
 
     #[test]
